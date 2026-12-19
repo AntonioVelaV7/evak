@@ -358,6 +358,11 @@ public class PlayerSmokeHealthHUD : MonoBehaviour
     [SerializeField]
     private float introPanelDistance = 1.05f;
 
+    [Header("Story Intro Cinematic (First Session Launch Only)")]
+    [Tooltip("Reference to StoryIntroCinematic playing the 5-image story sequence on first entry.")]
+    [SerializeField]
+    private StoryIntroCinematic storyIntroCinematic;
+
     [Header("HUD Colors")]
     [SerializeField]
     private Color healthyColor = new Color(0.12f, 0.78f, 0.98f, 1.0f);
@@ -495,6 +500,10 @@ public class PlayerSmokeHealthHUD : MonoBehaviour
     private Renderer[] cachedExteriorCityRenderers;
     private bool exteriorVisibilityInitialized = false;
     private bool lastExteriorVisibleState = true;
+    private bool storyCinematicEyeCloseActive = false;
+    private float storyCinematicEyeCloseAmount = 0f;
+    private int defaultBlackoutSortingOrder = 15;
+    private bool defaultBlackoutSortingOrderCached = false;
 
     public float MaxOxygen => maxOxygen;
     public float CurrentOxygen => currentOxygen;
@@ -504,7 +513,8 @@ public class PlayerSmokeHealthHUD : MonoBehaviour
     /// <summary>Cough sound used by the player; survivors reuse it with a different pitch.</summary>
     public AudioClip CoughClip => coughAudioClip;
 
-    public bool IsIntroActive => isIntroActive;
+    public bool IsStoryCinematicActive => storyIntroCinematic != null && storyIntroCinematic.IsPlayingCinematic;
+    public bool IsIntroActive => isIntroActive || IsStoryCinematicActive;
     public int CurrentIntroPageIndex => currentIntroPageIndex;
     public bool IsGameOver => isGameOver;
     public bool IsVictory => isVictory;
@@ -563,6 +573,70 @@ public class PlayerSmokeHealthHUD : MonoBehaviour
         CacheSmokeParticleBaselines();
         UpdateIndoorDarknessAndSmokeFog(true);
 
+        if (IsStoryCinematicActive)
+        {
+            PrepareForActiveStoryCinematic();
+        }
+        else if (showIntroOnStart && introCanvas != null)
+        {
+            SetGameplayHudCanvasesVisible(true);
+            ShowIntroBriefing(0);
+        }
+        else
+        {
+            SetGameplayHudCanvasesVisible(true);
+            isIntroActive = false;
+            SetIntroBriefingVisible(false, 0);
+            SetPlayerMovementProvidersEnabled(true);
+        }
+    }
+
+    /// <summary>
+    /// Freezes oxygen, stopwatch, HUD overlays, intro briefing, and foreground smoke particles
+    /// while the first-launch 5-image Story Cinematic plays on the big screen.
+    /// </summary>
+    public void PrepareForActiveStoryCinematic()
+    {
+        EnsureReferences();
+        isIntroActive = false;
+        SetIntroBriefingVisible(false, 0);
+        SetGameOverPanelVisible(false);
+        SetVictoryPanelVisible(false);
+        SetPlayerMovementProvidersEnabled(false);
+        if (ccGuard != null)
+        {
+            ccGuard.ClearPendingBodyTransformations();
+        }
+
+        currentOxygen = maxOxygen;
+        ResetEvacuationTimer();
+        isEvacuationTimerRunning = false;
+        HideHudNotificationImmediate();
+        SetGameplayHudCanvasesVisible(false);
+        SetSmokeParticlesPausedForCinematic(true);
+    }
+
+    /// <summary>
+    /// Controls the closing/opening eyelids overlay during the Story Intro Cinematic transitions.
+    /// </summary>
+    public void SetStoryCinematicEyeClose(bool active, float eyeCloseAmount)
+    {
+        storyCinematicEyeCloseActive = active;
+        storyCinematicEyeCloseAmount = active ? Mathf.Clamp01(eyeCloseAmount) : 0f;
+        UpdateBlackoutEyesEffect();
+    }
+
+    /// <summary>
+    /// Called at the pitch-black midpoint of the 5th image's eye-close transition so that as the
+    /// player's eyelids smoothly open, the smoky office, HUDs, and briefing/gameplay are already visible.
+    /// </summary>
+    public void OnStoryCinematicRevealWorldBehindClosedEyes()
+    {
+        SetSmokeParticlesPausedForCinematic(false);
+        SetGameplayHudCanvasesVisible(true);
+        currentOxygen = maxOxygen;
+        ResetEvacuationTimer();
+
         if (showIntroOnStart && introCanvas != null)
         {
             ShowIntroBriefing(0);
@@ -570,8 +644,71 @@ public class PlayerSmokeHealthHUD : MonoBehaviour
         else
         {
             isIntroActive = false;
+            isEvacuationTimerRunning = false;
             SetIntroBriefingVisible(false, 0);
-            SetPlayerMovementProvidersEnabled(true);
+        }
+
+        UpdateHudPlacement();
+        UpdateHudVisuals();
+        UpdateEvacuationTimerVisuals(true);
+        UpdateIndoorDarknessAndSmokeFog(true);
+    }
+
+    /// <summary>
+    /// Called once the 5th image's eye-opening transition completes (0% blackout) to unlock gameplay.
+    /// </summary>
+    public void OnStoryCinematicFinished()
+    {
+        SetStoryCinematicEyeClose(false, 0f);
+        SetGameplayHudCanvasesVisible(true);
+        ClearXRSimulatorHeldButtons();
+
+        if (showIntroOnStart && introCanvas != null)
+        {
+            ShowIntroBriefing(0);
+        }
+        else
+        {
+            StartGameFromIntro();
+        }
+    }
+
+    private void SetGameplayHudCanvasesVisible(bool visible)
+    {
+        if (hudCanvas != null && hudCanvas.enabled != visible)
+        {
+            hudCanvas.enabled = visible;
+        }
+        if (timerHudCanvas != null && timerHudCanvas.enabled != visible)
+        {
+            timerHudCanvas.enabled = visible;
+        }
+    }
+
+    private void SetSmokeParticlesPausedForCinematic(bool paused)
+    {
+        if (smokeParticleSystems == null || smokeParticleSystems.Length == 0)
+        {
+            CacheSmokeParticleBaselines();
+        }
+        if (smokeParticleSystems == null)
+        {
+            return;
+        }
+
+        foreach (var ps in smokeParticleSystems)
+        {
+            if (ps == null) continue;
+            if (paused)
+            {
+                ps.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+            }
+            else
+            {
+                ps.Clear(true);
+                ps.Simulate(2.0f, true, true);
+                ps.Play(true);
+            }
         }
     }
 
@@ -589,6 +726,13 @@ public class PlayerSmokeHealthHUD : MonoBehaviour
     private void OnDisable()
     {
         UnbindRetryEvents();
+        storyCinematicEyeCloseActive = false;
+        storyCinematicEyeCloseAmount = 0f;
+        if (blackoutCanvas != null && defaultBlackoutSortingOrderCached)
+        {
+            blackoutCanvas.sortingOrder = defaultBlackoutSortingOrder;
+        }
+        SetGameplayHudCanvasesVisible(true);
         SetPlayerMovementProvidersEnabled(true);
         SetExteriorCityVisible(true, true);
         if (outdoorDaylightSun != null) outdoorDaylightSun.enabled = true;
@@ -1483,10 +1627,30 @@ public class PlayerSmokeHealthHUD : MonoBehaviour
             return;
         }
 
-        if (isGameOver || isVictory || isIntroActive)
+        if (isGameOver || isVictory || IsIntroActive)
         {
             CurrentFireBurnIntensity = 0f;
             IsStandingInFlames = false;
+        }
+
+        if (IsStoryCinematicActive)
+        {
+            currentOxygen = maxOxygen;
+            isEvacuationTimerRunning = false;
+            bool hideWorldHuds = storyIntroCinematic != null && storyIntroCinematic.IsHidingGameplayWorld;
+            SetGameplayHudCanvasesVisible(!hideWorldHuds);
+            if (!hideWorldHuds)
+            {
+                UpdateHudVisuals();
+                UpdateEvacuationTimerVisuals(false);
+                if (isIntroActive)
+                {
+                    UpdateIntroPanelFollow();
+                }
+            }
+            UpdateBlackoutEyesEffect();
+            UpdateIndoorDarknessAndSmokeFog(false);
+            return;
         }
 
         if (isGameOver)
@@ -1649,12 +1813,19 @@ public class PlayerSmokeHealthHUD : MonoBehaviour
             return;
         }
 
+        if (!defaultBlackoutSortingOrderCached)
+        {
+            defaultBlackoutSortingOrder = blackoutCanvas.sortingOrder;
+            defaultBlackoutSortingOrderCached = true;
+        }
+
         float ratio = OxygenNormalized;
         float threshold = Mathf.Max(0.001f, blackoutStartThreshold);
+        float oxygenBlackout;
 
         if (isGameOver || ratio <= 0f)
         {
-            currentBlackoutAmount = 1f;
+            oxygenBlackout = 1f;
         }
         else if (ratio <= threshold)
         {
@@ -1663,11 +1834,28 @@ public class PlayerSmokeHealthHUD : MonoBehaviour
             // Smooth closing curve with a subtle heavy-eyelid pulse as consciousness fades
             float smooth = Mathf.SmoothStep(0f, 1f, rawProgress);
             float heavyBlink = Mathf.Sin(rawProgress * Mathf.PI * 2.5f) * 0.10f * (1f - rawProgress);
-            currentBlackoutAmount = Mathf.Clamp01(smooth + Mathf.Max(0f, heavyBlink));
+            oxygenBlackout = Mathf.Clamp01(smooth + Mathf.Max(0f, heavyBlink));
         }
         else
         {
-            currentBlackoutAmount = 0f;
+            oxygenBlackout = 0f;
+        }
+
+        if (storyCinematicEyeCloseActive)
+        {
+            if (blackoutCanvas.sortingOrder != 150)
+            {
+                blackoutCanvas.sortingOrder = 150;
+            }
+            currentBlackoutAmount = Mathf.Max(oxygenBlackout, storyCinematicEyeCloseAmount);
+        }
+        else
+        {
+            if (blackoutCanvas.sortingOrder != defaultBlackoutSortingOrder)
+            {
+                blackoutCanvas.sortingOrder = defaultBlackoutSortingOrder;
+            }
+            currentBlackoutAmount = oxygenBlackout;
         }
 
         bool shouldEnableBlackout = currentBlackoutAmount > 0.0001f;
@@ -1681,7 +1869,9 @@ public class PlayerSmokeHealthHUD : MonoBehaviour
             return;
         }
 
-        // 1. Darken the entire vision veil up to 100% pitch black at 0% oxygen
+        const float outerMargin = 420f;
+
+        // 1. Darken the entire vision veil up to 100% pitch black
         if (darknessVeilImage != null)
         {
             float veilAlpha = Mathf.Clamp01(Mathf.Pow(currentBlackoutAmount, 0.75f));
@@ -1690,6 +1880,9 @@ public class PlayerSmokeHealthHUD : MonoBehaviour
                 veilAlpha = 1f;
             }
             darknessVeilImage.color = new Color(0f, 0f, 0f, veilAlpha);
+            RectTransform veilRect = darknessVeilImage.rectTransform;
+            veilRect.offsetMin = new Vector2(-outerMargin, -outerMargin);
+            veilRect.offsetMax = new Vector2(outerMargin, outerMargin);
         }
 
         // 2. Close Top Eyelid downward from top edge (1.0) to center (0.48)
@@ -1698,8 +1891,8 @@ public class PlayerSmokeHealthHUD : MonoBehaviour
             float topBottomEdge = Mathf.Lerp(1f, 0.48f, currentBlackoutAmount);
             topEyelidRect.anchorMin = new Vector2(0f, topBottomEdge);
             topEyelidRect.anchorMax = new Vector2(1f, 1f);
-            topEyelidRect.offsetMin = Vector2.zero;
-            topEyelidRect.offsetMax = Vector2.zero;
+            topEyelidRect.offsetMin = new Vector2(-outerMargin, 0f);
+            topEyelidRect.offsetMax = new Vector2(outerMargin, outerMargin);
         }
 
         // 3. Close Bottom Eyelid upward from bottom edge (0.0) to center (0.52)
@@ -1708,8 +1901,8 @@ public class PlayerSmokeHealthHUD : MonoBehaviour
             float bottomTopEdge = Mathf.Lerp(0f, 0.52f, currentBlackoutAmount);
             bottomEyelidRect.anchorMin = new Vector2(0f, 0f);
             bottomEyelidRect.anchorMax = new Vector2(1f, bottomTopEdge);
-            bottomEyelidRect.offsetMin = Vector2.zero;
-            bottomEyelidRect.offsetMax = Vector2.zero;
+            bottomEyelidRect.offsetMin = new Vector2(-outerMargin, -outerMargin);
+            bottomEyelidRect.offsetMax = new Vector2(outerMargin, 0f);
         }
     }
 
@@ -2685,6 +2878,11 @@ public class PlayerSmokeHealthHUD : MonoBehaviour
         if (cachedEmergencyDoor == null)
         {
             cachedEmergencyDoor = Object.FindAnyObjectByType<EmergencyExitDoor>();
+        }
+
+        if (storyIntroCinematic == null)
+        {
+            storyIntroCinematic = Object.FindFirstObjectByType<StoryIntroCinematic>(FindObjectsInactive.Include);
         }
 
         if (exteriorCityRoot != null && (cachedExteriorCityRenderers == null || cachedExteriorCityRenderers.Length == 0))

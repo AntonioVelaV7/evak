@@ -35,6 +35,15 @@ public class XRCharacterControllerGuard : MonoBehaviour
     [SerializeField, Range(0.08f, 0.25f)]
     private float targetCapsuleRadius = 0.12f;
 
+    [Header("Permanent Run Speed (No Shift Required)")]
+    [Tooltip("If true, the player always moves at full running speed with WASD / thumbstick without needing to hold Left Shift.")]
+    [SerializeField]
+    private bool alwaysRunWithoutShift = true;
+
+    [Tooltip("Permanent running speed in meters/second (matches DynamicMoveProvider 2.50 m/s run speed).")]
+    [SerializeField, Range(1.5f, 6.0f)]
+    private float permanentRunSpeed = 2.50f;
+
     private const float AnchorEpsilon = 1e-5f;
 
     private XROrigin xrOrigin;
@@ -51,6 +60,8 @@ public class XRCharacterControllerGuard : MonoBehaviour
 
     private XRDeviceSimulator simulator;
     private SimulatedDeviceLifecycleManager lifecycleManager;
+    private LocomotionProvider dynamicMoveProviderComp;
+    private PropertyInfo dynamicMoveSpeedProp;
     private float verticalFallSpeed;
 
     private static readonly FieldInfo TransformationsQueueField =
@@ -132,9 +143,71 @@ public class XRCharacterControllerGuard : MonoBehaviour
             gravityProvider.updateCharacterControllerCenterEachFrame = false;
         }
 
-        if (simulator != null && simulator.isActiveAndEnabled && HmdStateField != null && LeftCtrlStateField != null && RightCtrlStateField != null)
+        if (simulator != null && simulator.isActiveAndEnabled)
         {
-            SynchronizeSimulatorMovementAndPoses();
+            EnforcePermanentRunSpeed();
+
+            if (HmdStateField != null && LeftCtrlStateField != null && RightCtrlStateField != null)
+            {
+                SynchronizeSimulatorMovementAndPoses();
+            }
+        }
+    }
+
+    private void EnforcePermanentRunSpeed()
+    {
+        if (!alwaysRunWithoutShift)
+        {
+            return;
+        }
+
+        float runSpeed = Mathf.Max(1.5f, permanentRunSpeed);
+
+        if (simulator != null)
+        {
+            const float baseAxisSpeed = 0.20f;
+            float targetBodyMult = runSpeed / baseAxisSpeed;
+            float targetYSpeed = 1.0f / targetBodyMult;
+
+            if (Mathf.Abs(simulator.keyboardXTranslateSpeed - baseAxisSpeed) > 0.0001f)
+            {
+                simulator.keyboardXTranslateSpeed = baseAxisSpeed;
+            }
+            if (Mathf.Abs(simulator.keyboardZTranslateSpeed - baseAxisSpeed) > 0.0001f)
+            {
+                simulator.keyboardZTranslateSpeed = baseAxisSpeed;
+            }
+            if (Mathf.Abs(simulator.keyboardBodyTranslateMultiplier - targetBodyMult) > 0.0001f)
+            {
+                simulator.keyboardBodyTranslateMultiplier = targetBodyMult;
+            }
+            if (Mathf.Abs(simulator.keyboardYTranslateSpeed - targetYSpeed) > 0.0001f)
+            {
+                simulator.keyboardYTranslateSpeed = targetYSpeed;
+            }
+        }
+
+        if (dynamicMoveProviderComp == null)
+        {
+            LocomotionProvider[] providers = GetComponentsInChildren<LocomotionProvider>(true);
+            for (int i = 0; i < providers.Length; i++)
+            {
+                if (providers[i] != null && providers[i].GetType().Name == "DynamicMoveProvider")
+                {
+                    dynamicMoveProviderComp = providers[i];
+                    dynamicMoveSpeedProp = dynamicMoveProviderComp.GetType().GetProperty("moveSpeed", BindingFlags.Instance | BindingFlags.Public);
+                    break;
+                }
+            }
+        }
+
+        if (dynamicMoveProviderComp != null && dynamicMoveSpeedProp != null)
+        {
+            float curSpeed = (float)dynamicMoveSpeedProp.GetValue(dynamicMoveProviderComp);
+            if (Mathf.Abs(curSpeed - runSpeed) > 0.001f)
+            {
+                dynamicMoveSpeedProp.SetValue(dynamicMoveProviderComp, runSpeed);
+            }
         }
     }
 
@@ -182,6 +255,19 @@ public class XRCharacterControllerGuard : MonoBehaviour
             hmdState.centerEyePosition.z - AnchorEpsilon);
 
         bool menuBlocked = playerHud != null && (playerHud.IsIntroActive || playerHud.IsGameOver || playerHud.IsVictory);
+        bool cinematicLocked = playerHud != null && playerHud.IsStoryCinematicActive;
+
+        if (cinematicLocked && Mathf.Abs(hmdState.centerEyePosition.y - AnchorEpsilon) > 1e-5f)
+        {
+            float deltaY = hmdState.centerEyePosition.y - AnchorEpsilon;
+            hmdState.centerEyePosition.y = AnchorEpsilon;
+            hmdState.devicePosition = hmdState.centerEyePosition;
+            leftState.devicePosition.y -= deltaY;
+            rightState.devicePosition.y -= deltaY;
+            OffsetSimulatedHandXZ(LeftHandStateField, RightHandStateField, new Vector3(0f, -deltaY, 0f));
+            hmdDirty = true;
+            ctrlDirty = true;
+        }
 
         if (deltaDeviceXZ.sqrMagnitude > 1e-11f)
         {
@@ -215,6 +301,14 @@ public class XRCharacterControllerGuard : MonoBehaviour
                 }
 
                 Vector3 moveVec = worldDeltaXZ;
+                if (alwaysRunWithoutShift && Time.deltaTime > 1e-5f)
+                {
+                    float maxStep = Mathf.Max(1.5f, permanentRunSpeed) * Time.deltaTime;
+                    if (moveVec.sqrMagnitude > maxStep * maxStep)
+                    {
+                        moveVec = moveVec.normalized * maxStep;
+                    }
+                }
                 if (transform.position.y > 0.002f || !characterController.isGrounded)
                 {
                     moveVec.y = verticalFallSpeed * Time.deltaTime;

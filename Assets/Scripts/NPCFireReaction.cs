@@ -93,6 +93,16 @@ public class NPCFireReaction : MonoBehaviour
 
     private void Evaluate()
     {
+        if (hud == null)
+        {
+            hud = FindFirstObjectByType<PlayerSmokeHealthHUD>();
+        }
+
+        if (hud != null && (hud.IsIntroActive || hud.IsGameOver || hud.IsVictory))
+        {
+            return;
+        }
+
         if (controller.CurrentState == EvacuationNPCController.NPCMovementState.ReachedSafeZone)
         {
             controller.SetReaction(EvacuationNPCController.ReactionPose.None);
