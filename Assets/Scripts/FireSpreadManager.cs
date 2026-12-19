@@ -91,6 +91,7 @@ public class FireSpreadManager : MonoBehaviour
     private static readonly RaycastHit[] RayHits = new RaycastHit[RayBufferSize];
 
     private readonly List<ExtinguishableFire> candidates = new List<ExtinguishableFire>(16);
+    private PlayerSmokeHealthHUD playerHud;
     private float timer;
     private int spawnCounter;
 
@@ -114,6 +115,16 @@ public class FireSpreadManager : MonoBehaviour
     private void Update()
     {
         if (!spreadEnabled)
+        {
+            return;
+        }
+
+        if (playerHud == null)
+        {
+            playerHud = FindFirstObjectByType<PlayerSmokeHealthHUD>();
+        }
+
+        if (playerHud != null && (playerHud.IsIntroActive || playerHud.IsGameOver || playerHud.IsVictory))
         {
             return;
         }

@@ -2,10 +2,12 @@ using System.Collections.Generic;
 using System.Reflection;
 using TMPro;
 using UnityEngine;
+using UnityEngine.Events;
 using UnityEngine.InputSystem;
 using UnityEngine.UI;
 using UnityEngine.XR.Interaction.Toolkit;
 using UnityEngine.XR.Interaction.Toolkit.Attachment;
+using UnityEngine.XR.Interaction.Toolkit.Inputs.Simulation;
 using UnityEngine.XR.Interaction.Toolkit.Interactables;
 using UnityEngine.XR.Interaction.Toolkit.Interactors;
 
@@ -105,6 +107,23 @@ public class ExtinguisherController : MonoBehaviour
     [SerializeField]
     private bool isSpraying = false;
 
+    [Header("Keyboard Spray Control (Toggle / Tecla F)")]
+    [Tooltip("If true, allows turning the extinguisher spray on and off with the configured keyboard key (F by default).")]
+    [SerializeField]
+    private bool enableKeyboardSpray = true;
+
+    [Tooltip("Keyboard key used to activate and deactivate the extinguisher spray (default: Key.F).")]
+    [SerializeField]
+    private Key sprayKey = Key.F;
+
+    [Tooltip("Toggle mode (Alternar): press F once to spray continuously without holding F; press F again to turn it off and freeze remaining chemical.")]
+    [SerializeField]
+    private bool toggleSprayMode = true;
+
+    [Tooltip("If true, the extinguisher must be grabbed/held in hand for the keyboard key (F) to control spraying.")]
+    [SerializeField]
+    private bool requireGrabForKeyboardSpray = true;
+
     [Header("Low-Chemical Force Reduction")]
     [Tooltip("Normalized threshold (0-1) below which the spray progressively loses force and reach.")]
     [Range(0.05f, 0.5f)]
@@ -183,8 +202,10 @@ public class ExtinguisherController : MonoBehaviour
     private bool sprayOutputActive = false;
     private float sprayActiveElapsed = 0f;
     private bool isHeldTriggerSpraying = false;
+    private bool isKeyboardSpraying = false;
     private Rigidbody cachedRigidbody;
     private BoxCollider floorGrabAssistCollider;
+    private XRDeviceSimulator cachedXrSimulator;
     private GameObject cachedXrSimulatorObj;
     private PlayerSmokeHealthHUD cachedPlayerHud;
     private Camera cachedMainCamera;
@@ -261,6 +282,24 @@ public class ExtinguisherController : MonoBehaviour
     public bool IsDepleted => currentChemical <= 0f;
 
     public bool IsSpraying => isSpraying;
+
+    public bool EnableKeyboardSpray
+    {
+        get => enableKeyboardSpray;
+        set => enableKeyboardSpray = value;
+    }
+
+    public Key SprayKey
+    {
+        get => sprayKey;
+        set => sprayKey = value;
+    }
+
+    public bool ToggleSprayMode
+    {
+        get => toggleSprayMode;
+        set => toggleSprayMode = value;
+    }
 
     public float CurrentSprayForceMultiplier { get; private set; } = 1f;
     #endregion
@@ -528,13 +567,13 @@ public class ExtinguisherController : MonoBehaviour
             grabInteractable.selectExited.AddListener(OnSelectExited);
 
             grabInteractable.activated.RemoveListener(OnActivated);
-            if (grabInteractable.activated.GetPersistentEventCount() == 0)
+            if (DisableDirectSprayPersistentListeners(grabInteractable.activated))
             {
                 grabInteractable.activated.AddListener(OnActivated);
             }
 
             grabInteractable.deactivated.RemoveListener(OnDeactivated);
-            if (grabInteractable.deactivated.GetPersistentEventCount() == 0)
+            if (DisableDirectSprayPersistentListeners(grabInteractable.deactivated))
             {
                 grabInteractable.deactivated.AddListener(OnDeactivated);
             }
@@ -555,6 +594,11 @@ public class ExtinguisherController : MonoBehaviour
         }
 
         isHeldTriggerSpraying = false;
+        isKeyboardSpraying = false;
+        if (isSpraying)
+        {
+            StopSpraying();
+        }
 
         if (sprayAudioSource != null && sprayAudioSource.isPlaying)
         {
@@ -567,6 +611,72 @@ public class ExtinguisherController : MonoBehaviour
         {
             nozzlePhysics.SetPressurized(false, 0f);
         }
+    }
+
+    private bool DisableDirectSprayPersistentListeners(UnityEventBase unityEvent)
+    {
+        if (unityEvent == null)
+        {
+            return false;
+        }
+
+        int count = unityEvent.GetPersistentEventCount();
+        if (count == 0)
+        {
+            return true;
+        }
+
+        bool anyOtherPersistentListener = false;
+        for (int i = 0; i < count; i++)
+        {
+            Object target = unityEvent.GetPersistentTarget(i);
+            string method = unityEvent.GetPersistentMethodName(i);
+            if (target == this && (method == nameof(StartSpraying) || method == nameof(StopSpraying)))
+            {
+                unityEvent.SetPersistentListenerState(i, UnityEventCallState.Off);
+            }
+            else
+            {
+                anyOtherPersistentListener = true;
+            }
+        }
+
+        return !anyOtherPersistentListener;
+    }
+
+    private bool IsMenuOverlayBlockingInput()
+    {
+        if (cachedPlayerHud == null)
+        {
+            cachedPlayerHud = Object.FindAnyObjectByType<PlayerSmokeHealthHUD>();
+        }
+
+        return cachedPlayerHud != null && (cachedPlayerHud.IsIntroActive || cachedPlayerHud.IsGameOver || cachedPlayerHud.IsVictory);
+    }
+
+    private bool IsXrSimulatorActive()
+    {
+        if (cachedXrSimulator == null)
+        {
+            cachedXrSimulator = Object.FindFirstObjectByType<XRDeviceSimulator>(FindObjectsInactive.Include);
+        }
+
+        if (cachedXrSimulator != null)
+        {
+            return cachedXrSimulator.isActiveAndEnabled;
+        }
+
+        if (cachedXrSimulatorObj == null)
+        {
+            cachedXrSimulatorObj = GameObject.Find("XR Device Simulator");
+        }
+
+        return cachedXrSimulatorObj != null && cachedXrSimulatorObj.activeInHierarchy;
+    }
+
+    private bool IsSimulatorKeyboardControlActive()
+    {
+        return enableKeyboardSpray && IsXrSimulatorActive();
     }
 
     private void FixedUpdate()
@@ -627,6 +737,88 @@ public class ExtinguisherController : MonoBehaviour
         }
     }
 
+    private void HandleKeyboardSprayInput()
+    {
+        if (!enableKeyboardSpray)
+        {
+            if (isKeyboardSpraying)
+            {
+                isKeyboardSpraying = false;
+                if (!isHeldTriggerSpraying && isSpraying)
+                {
+                    StopSpraying();
+                }
+            }
+            return;
+        }
+
+        if (IsMenuOverlayBlockingInput())
+        {
+            if (isKeyboardSpraying || isSpraying)
+            {
+                isKeyboardSpraying = false;
+                isHeldTriggerSpraying = false;
+                StopSpraying();
+            }
+            return;
+        }
+
+        bool isHeld = grabInteractable == null || grabInteractable.isSelected;
+        if (requireGrabForKeyboardSpray && !isHeld)
+        {
+            if (isKeyboardSpraying)
+            {
+                isKeyboardSpraying = false;
+                if (isSpraying)
+                {
+                    StopSpraying();
+                }
+            }
+            return;
+        }
+
+        if (Keyboard.current == null || sprayKey == Key.None)
+        {
+            return;
+        }
+
+        var keyControl = Keyboard.current[sprayKey];
+        if (keyControl == null)
+        {
+            return;
+        }
+
+        if (toggleSprayMode)
+        {
+            if (keyControl.wasPressedThisFrame)
+            {
+                ToggleSpraying();
+            }
+        }
+        else
+        {
+            if (keyControl.isPressed)
+            {
+                if (!IsDepleted)
+                {
+                    isKeyboardSpraying = true;
+                    if (!isSpraying)
+                    {
+                        StartSpraying();
+                    }
+                }
+            }
+            else if (isKeyboardSpraying)
+            {
+                isKeyboardSpraying = false;
+                if (!isHeldTriggerSpraying && isSpraying)
+                {
+                    StopSpraying();
+                }
+            }
+        }
+    }
+
     private void SyncHeldTriggerSprayState()
     {
         if (grabInteractable == null || !grabInteractable.isSelected)
@@ -634,11 +826,20 @@ public class ExtinguisherController : MonoBehaviour
             if (isHeldTriggerSpraying)
             {
                 isHeldTriggerSpraying = false;
-                if (isSpraying)
+                if (!isKeyboardSpraying && isSpraying)
                 {
                     StopSpraying();
                 }
             }
+            return;
+        }
+
+        // In XR Device Simulator, Left Mouse Button is bound simultaneously to Grip (grab) and Trigger (activate).
+        // When keyboard spray control (Key.F) is enabled, ignore the simulator's coupled Trigger/Mouse input
+        // so grabbing the extinguisher never auto-sprays and Key.F cleanly toggles spraying ON and OFF.
+        if (IsSimulatorKeyboardControlActive())
+        {
+            isHeldTriggerSpraying = false;
             return;
         }
 
@@ -658,22 +859,11 @@ public class ExtinguisherController : MonoBehaviour
             }
         }
 
-        // In XR Device Simulator on PC, if the player grabbed the extinguisher and released LeftShift/Space,
-        // XRDeviceSimulator stops forwarding Mouse Left Click to the controller's TriggerButton.
-        // Allow direct Mouse Left Click to spray while holding the extinguisher (unless an overlay panel is open).
-        if (!triggerPressed)
+        // Fallback for XR Device Simulator only when keyboard spray control is explicitly disabled.
+        if (!triggerPressed && !enableKeyboardSpray)
         {
-            if (cachedXrSimulatorObj == null)
-            {
-                cachedXrSimulatorObj = GameObject.Find("XR Device Simulator");
-            }
-            if (cachedPlayerHud == null)
-            {
-                cachedPlayerHud = Object.FindAnyObjectByType<PlayerSmokeHealthHUD>();
-            }
-
-            bool simulatorActive = cachedXrSimulatorObj != null && cachedXrSimulatorObj.activeInHierarchy;
-            bool menuPanelOpen = cachedPlayerHud != null && (cachedPlayerHud.IsIntroActive || cachedPlayerHud.IsGameOver || cachedPlayerHud.IsVictory);
+            bool simulatorActive = IsXrSimulatorActive();
+            bool menuPanelOpen = IsMenuOverlayBlockingInput();
             if (simulatorActive && !menuPanelOpen && Mouse.current != null && Mouse.current.leftButton.isPressed)
             {
                 foundInputInteractor = true;
@@ -697,6 +887,7 @@ public class ExtinguisherController : MonoBehaviour
         else if (isHeldTriggerSpraying)
         {
             isHeldTriggerSpraying = false;
+            isKeyboardSpraying = false;
             if (isSpraying)
             {
                 StopSpraying();
@@ -706,6 +897,7 @@ public class ExtinguisherController : MonoBehaviour
 
     private void Update()
     {
+        HandleKeyboardSprayInput();
         SyncHeldTriggerSprayState();
 
         if (isSpraying)
@@ -731,7 +923,7 @@ public class ExtinguisherController : MonoBehaviour
                     {
                         var emission = smokeParticles.emission;
                         if (!emission.enabled) emission.enabled = true;
-                        if (!smokeParticles.isPlaying) smokeParticles.Play(true);
+                        if (!smokeParticles.isPlaying || !smokeParticles.isEmitting) smokeParticles.Play(true);
                     }
                     if (sprayTrigger != null && !sprayTrigger.enabled)
                     {
@@ -765,6 +957,16 @@ public class ExtinguisherController : MonoBehaviour
             if (nozzlePhysics != null && nozzlePhysics.IsPressurized)
             {
                 nozzlePhysics.SetPressurized(false, 0f);
+            }
+
+            if (smokeParticles != null && smokeParticles.isEmitting)
+            {
+                smokeParticles.Stop(true, ParticleSystemStopBehavior.StopEmitting);
+            }
+
+            if (sprayTrigger != null && sprayTrigger.enabled)
+            {
+                sprayTrigger.enabled = false;
             }
 
             if (sprayAudioSource != null && sprayAudioSource.isPlaying)
@@ -1105,6 +1307,31 @@ public class ExtinguisherController : MonoBehaviour
     }
 
     /// <summary>
+    /// Toggles the extinguisher spray ON or OFF while freezing remaining chemical charge when turned OFF.
+    /// </summary>
+    [ContextMenu("Toggle Spraying")]
+    public void ToggleSpraying()
+    {
+        if (isSpraying)
+        {
+            isKeyboardSpraying = false;
+            isHeldTriggerSpraying = false;
+            StopSpraying();
+        }
+        else if (!IsDepleted)
+        {
+            isKeyboardSpraying = true;
+            StartSpraying();
+        }
+        else
+        {
+            isKeyboardSpraying = false;
+            StopSpraying();
+            UpdateHudVisuals();
+        }
+    }
+
+    /// <summary>
     /// Starts spraying pressurized smoke particles and plays the 3D spray sound if chemical remains.
     /// When chemical is 0%, it refuses to start and ensures sound is stopped.
     /// </summary>
@@ -1162,7 +1389,7 @@ public class ExtinguisherController : MonoBehaviour
             emission.enabled = true;
         }
 
-        if (!smokeParticles.isPlaying)
+        if (!smokeParticles.isPlaying || !smokeParticles.isEmitting)
         {
             smokeParticles.Play(true);
         }
@@ -1195,6 +1422,7 @@ public class ExtinguisherController : MonoBehaviour
     public void StopSpraying()
     {
         isSpraying = false;
+        isKeyboardSpraying = false;
         sprayOutputActive = false;
         sprayActiveElapsed = 0f;
 
@@ -1203,7 +1431,7 @@ public class ExtinguisherController : MonoBehaviour
             nozzlePhysics.SetPressurized(false, 0f);
         }
 
-        if (smokeParticles != null && smokeParticles.isPlaying)
+        if (smokeParticles != null && (smokeParticles.isPlaying || smokeParticles.isEmitting))
         {
             smokeParticles.Stop(true, ParticleSystemStopBehavior.StopEmitting);
         }
@@ -1317,6 +1545,7 @@ public class ExtinguisherController : MonoBehaviour
         initialWorldRotation = targetRotation;
 
         isHeldTriggerSpraying = false;
+        isKeyboardSpraying = false;
         StopSpraying();
         RefillExtinguisher();
         StopGrabFeedbackParticles();
@@ -1430,6 +1659,8 @@ public class ExtinguisherController : MonoBehaviour
         }
 
         isSeatedOnWallBracket = false;
+        isHeldTriggerSpraying = false;
+        isKeyboardSpraying = false;
         SetFloorGrabAssistActive(false);
         SetIgnorePlayerCharacterCollision(true);
         StartGrabFeedbackParticles();
@@ -1443,6 +1674,12 @@ public class ExtinguisherController : MonoBehaviour
     /// </summary>
     public void OnActivated(ActivateEventArgs args)
     {
+        if (IsSimulatorKeyboardControlActive() || IsMenuOverlayBlockingInput())
+        {
+            return;
+        }
+
+        isHeldTriggerSpraying = true;
         StartSpraying();
     }
 
@@ -1451,7 +1688,13 @@ public class ExtinguisherController : MonoBehaviour
     /// </summary>
     public void OnDeactivated(DeactivateEventArgs args)
     {
+        if (IsSimulatorKeyboardControlActive())
+        {
+            return;
+        }
+
         isHeldTriggerSpraying = false;
+        isKeyboardSpraying = false;
         StopSpraying();
     }
 
@@ -1461,6 +1704,7 @@ public class ExtinguisherController : MonoBehaviour
     public void OnSelectExited(SelectExitEventArgs args)
     {
         isHeldTriggerSpraying = false;
+        isKeyboardSpraying = false;
         StopSpraying();
         if (grabInteractable == null || !grabInteractable.isSelected)
         {
